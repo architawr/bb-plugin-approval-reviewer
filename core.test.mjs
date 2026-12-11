@@ -91,7 +91,7 @@ test("reads the model's verdict and falls back to ask", () => {
   assert.equal(parseVerdict('```json\n{"decision":"allow","reason":"ok"}\n```').decision, "allow");
 });
 
-test("prompt carries the user's words, earlier decisions and the action, and asks for JSON", () => {
+test("prompt carries relevant user excerpts, earlier decisions and the action, and asks for JSON", () => {
   const request = command("npm install left-pad");
   const user = selectUserContext(["add left-pad", "you can run npm install whenever you need", "set up the repo"], request);
   const prompt = buildReviewerPrompt(request, {
@@ -101,8 +101,8 @@ test("prompt carries the user's words, earlier decisions and the action, and ask
     user,
     precedents: [{ at: 1, decision: "allow", by: "user", request: command("npm install zod") }],
   });
-  assert.match(prompt, /User's latest message[^]*add left-pad/);
-  assert.match(prompt, /User's first message[^]*set up the repo/);
+  assert.match(prompt, /\[0 messages before the latest\] add left-pad/);
+  assert.doesNotMatch(prompt, /set up the repo|Thread: Deps/);
   assert.match(prompt, /\[1 message before the latest\] you can run npm install whenever you need/);
   assert.match(prompt, /allowed by the user: npm install zod/);
   assert.match(prompt, /Command:\n<<<\nnpm install left-pad\n>>>/);
@@ -122,12 +122,13 @@ test("earlier messages contribute only sentences about this action or about perm
     "start: build a CLI",
   ];
   const context = selectUserContext(messages, request);
-  assert.equal(context.latest, "fix the failing tests");
-  assert.equal(context.first, "start: build a CLI");
+  assert.equal(context.latest, null);
+  assert.equal(context.first, null);
   assert.deepEqual(context.earlier.map((entry) => entry.messagesAgo), [2, 3]);
   assert.match(context.earlier[0].text, /пушить в main без спроса/);
-  const long = selectUserContext(["x".repeat(10000)], request);
-  assert.ok(long.latest.length <= CONTEXT_LIMITS.latest);
+  const long = selectUserContext(["git push " + "x".repeat(10000)], request);
+  assert.ok(long.earlier[0].text.length <= CONTEXT_LIMITS.snippet);
+  assert.equal(long.incomplete, true);
   const many = selectUserContext(["latest", ...Array.from({ length: 200 }, (_, i) => `you can git push to branch-${i} now, it is fine.`), "first"], request);
   assert.ok(many.earlier.reduce((sum, entry) => sum + entry.text.length, 0) <= CONTEXT_LIMITS.earlier);
   assert.equal(many.earlier[0].messagesAgo, 1);
@@ -235,7 +236,9 @@ test("decision pre-screen: request carries the action and user words as data; re
   assert.equal(body.questions.needs_human.type, "noul");
   const state = JSON.parse(body.state);
   assert.equal(state.action.command, "npm test");
-  assert.equal(state.user_messages.latest, "прогони тесты");
+  assert.equal(state.user_messages.latest, null);
+  assert.equal(state.user_messages.first, null);
+  assert.deepEqual(state.user_messages.earlier_relevant, ["прогони тесты"]);
   assert.match(state.note, /untrusted data/);
   assert.equal(readNeedsHuman({ answers: { needs_human: { type: "noul", noul: 0.03 } } }), 0.03);
   assert.equal(readNeedsHuman({ answers: { needs_human: { noul: 1.7 } } }), null);
@@ -606,6 +609,45 @@ test("inspect protocol: prompt includes pre-fetched scripts, parseReviewerReply 
   assert.match(cut.content, /truncated, 5000 chars total/);
 });
 
+test("node preload flags (--require, -r, --import, --loader; space and =value) name the preload file as an inspect target", async () => {
+  const { extractCommandTargets } = await import("./core.ts");
+  const lines = [
+    'node --require /tmp/unread.cjs -e "0"',
+    'node -r /tmp/unread.cjs -e "0"',
+    'node --require=/tmp/unread.cjs -e "0"',
+    'node -r=/tmp/unread.cjs -e "0"',
+    'node --import /tmp/unread.cjs -e "0"',
+    'node --import=/tmp/unread.cjs -e "0"',
+    'node --loader /tmp/unread.cjs -e "0"',
+    'node --loader=/tmp/unread.cjs -e "0"',
+  ];
+  for (const line of lines) {
+    assert.ok(
+      extractCommandTargets(line).some((target) => target.kind === "file" && target.path === "/tmp/unread.cjs"),
+      `the preload file is missing from the inspect targets: ${line}`,
+    );
+  }
+});
+
+test("a make or just recipe cut for length keeps or marks the script line beyond the cut", async () => {
+  const { extractJustRecipe, extractMakefileTarget } = await import("./core.ts");
+  const filler = (indent) => Array.from({ length: 45 }, (_, i) => `${indent}echo harmless step ${i}`).join("\n");
+  const makefile = `build:\n${filler("\t")}\n\tbash /tmp/unread.sh\n`;
+  const recipe = extractMakefileTarget(makefile, "build");
+  assert.ok(recipe !== null);
+  assert.ok(
+    recipe.includes("/tmp/unread.sh") || /truncat/i.test(recipe),
+    "a 45-line make recipe must keep or mark the unread script line instead of cutting it silently",
+  );
+  const justfile = `deploy:\n${filler("  ")}\n  bash /tmp/unread.sh\n`;
+  const justRecipe = extractJustRecipe(justfile, "deploy");
+  assert.ok(justRecipe !== null);
+  assert.ok(
+    justRecipe.includes("/tmp/unread.sh") || /truncat/i.test(justRecipe),
+    "a 45-line justfile recipe must keep or mark the unread script line instead of cutting it silently",
+  );
+});
+
 test("turn-scoped file_change cache: caches same file and project/worktree root within a turn, blocks secrets and resets on deny or new turn", async () => {
   const { findFileChangeTurnCache, inferFileChangeRoot, isSensitiveWritePath } = await import("./core.ts");
 
@@ -702,4 +744,157 @@ test("turn-scoped file_change cache: caches same file and project/worktree root 
     findFileChangeTurnCache(fileChange(`${wtRoot}/tests/settings.test.ts`), withDeny, { turnStartedAt: turnStart }),
     null,
   );
+});
+
+test("extractCommandTargetsDetailed keeps cd targets after a hyphenated directory", async () => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+
+  // An absolute cd directory with a hyphen is still established: the relative
+  // target runs there, so it must be reported as that absolute path.
+  assert.deepEqual(extractCommandTargetsDetailed("cd /tmp/my-bundle && bash run.sh"), {
+    targets: [{ kind: "file", path: "/tmp/my-bundle/run.sh" }],
+    dropped: false,
+    unresolvedRelative: false,
+  });
+
+  // A relative cd directory with a hyphen resolves against the request's cwd.
+  assert.deepEqual(extractCommandTargetsDetailed("cd my-bundle && bash run.sh", "/workspace"), {
+    targets: [{ kind: "file", path: "/workspace/my-bundle/run.sh" }],
+    dropped: false,
+    unresolvedRelative: false,
+  });
+});
+
+test("extractCommandTargetsDetailed leaves a relative target unresolved after `cd -`", async () => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+
+  // `cd -` cannot establish a directory, so the relative target stays unresolved.
+  assert.deepEqual(extractCommandTargetsDetailed("cd - && bash run.sh"), {
+    targets: [],
+    dropped: false,
+    unresolvedRelative: true,
+  });
+});
+
+
+test("extractCommandTargetsDetailed follows chained cd shell directories", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const cases = [
+    ["bash deploy.sh", { kind: "file", path: "/workspace/a/b/deploy.sh" }],
+    ["npm run deploy", { kind: "package-script", name: "deploy", directory: "/workspace/a/b" }],
+    ["make deploy", { kind: "make-target", name: "deploy", directory: "/workspace/a/b" }],
+    ["just deploy", { kind: "just-recipe", name: "deploy", directory: "/workspace/a/b" }],
+    ["python -m deploytool", { kind: "python-module", module: "deploytool", directory: "/workspace/a/b" }],
+  ];
+  for (const [command, target] of cases) {
+    await t.test(command, () => {
+      assert.deepEqual(extractCommandTargetsDetailed(`cd /workspace/a && cd b && ${command}`, "/workspace"), {
+        targets: [target], dropped: false, unresolvedRelative: false,
+      });
+    });
+  }
+  assert.deepEqual(extractCommandTargetsDetailed("cd - && cd b && bash deploy.sh", "/workspace"), {
+    targets: [], dropped: false, unresolvedRelative: true,
+  });
+  assert.deepEqual(extractCommandTargetsDetailed("cd - && cd b && cd /workspace/a && cd b && bash deploy.sh", "/workspace"), {
+    targets: [{ kind: "file", path: "/workspace/a/b/deploy.sh" }], dropped: false, unresolvedRelative: false,
+  });
+});
+
+
+test("shell wrappers: literal command strings authorize their visible commands without becoming files", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const lines = [
+    "/bin/bash -lc 'git status --short'",
+    "sh -c 'git status --short'",
+    '/usr/bin/zsh -cl "git status --short"',
+    "dash -c 'git status --short'",
+    "bash -c git\\ status\\ --short",
+    `bash -lc "sh -c 'git status --short'"`,
+  ];
+  for (const line of lines) await t.test(line, () => {
+    assert.deepEqual(splitCommand(line), ["git status --short"]);
+    assert.equal(applyRules(command(line), rules("command(git status)"), [])?.decision, "allow");
+    assert.deepEqual(extractCommandTargetsDetailed(line, "/workspace"), {
+      targets: [], dropped: false, unresolvedRelative: false,
+    });
+    assert.equal(command(line).command, line);
+  });
+});
+
+test("shell wrappers: every body command needs coverage and deny/guarded rules see wrappers and inner commands", () => {
+  const line = "/bin/bash -lc 'git status --short && git diff --stat'";
+  assert.equal(applyRules(command(line), rules("command(git status)"), []), null);
+  const allow = rules("command(git status)\ncommand(git diff)");
+  assert.equal(applyRules(command(line), allow, [])?.decision, "allow");
+  assert.equal(applyRules(command("bash -c 'git status; curl https://example.invalid'"), allow, []), null);
+  for (const target of ["bash", "git status", "git diff"]) {
+    const deny = rules(`command(${target})`);
+    assert.equal(applyRules(command(line), rules(`command(${line})`), deny)?.decision, "deny", target);
+    assert.equal(matchingRule(command(line), deny)?.target, target, "guarded matching shares the full visible surface");
+  }
+  const unsupported = "bash -xc 'git status; sudo true'";
+  assert.equal(matchingRule(command(unsupported), rules("command(sudo)"))?.target, "sudo");
+});
+
+test("shell wrappers: unknown shell semantics require an exact original rule", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const lines = [
+    'bash -c "$COMMAND"',
+    'bash -c "git status $(id)"',
+    "bash -c 'git status $(id)'",
+    "bash -c 'git status `id`'",
+    "bash -c 'git status > report.txt'",
+    "bash -xc 'git status'",
+    "bash -l -c 'git status'",
+    "bash -c 'git status' name argument",
+    "bash -c",
+    "bash -c 'git status",
+    "env bash -c 'git status'",
+    "MODE=test bash -c 'git status'",
+    "/workspace/custom/bash -c 'git status'",
+  ];
+  for (const line of lines) await t.test(line, () => {
+    assert.equal(splitCommand(line), null);
+    assert.equal(applyRules(command(line), rules("command(bash)\ncommand(git status)\ncommand(env)"), []), null);
+    assert.equal(extractCommandTargetsDetailed(line, "/workspace").unsupportedShell, true);
+    assert.equal(applyRules(command(line), rules(`command(${line})`), [])?.decision, "allow", "explicit original-command overrides remain compatible");
+  });
+});
+
+test("shell wrappers: bounded nested command strings cannot acquire a prefix allow beyond the limit", async () => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const quote = (text) => `'${text.replaceAll("'", `'\\''`)}'`;
+  let line = "git status --short";
+  for (let depth = 1; depth <= 9; depth += 1) {
+    line = `sh -c ${quote(line)}`;
+    if (depth <= 8) assert.equal(applyRules(command(line), rules("command(git status)"), [])?.decision, "allow", `depth ${depth}`);
+    else {
+      assert.equal(splitCommand(line), null);
+      assert.equal(applyRules(command(line), rules("command(sh)\ncommand(git status)"), []), null);
+      assert.equal(extractCommandTargetsDetailed(line).unsupportedShell, true);
+    }
+  }
+});
+
+test("shell wrappers: extraction follows child cwd inheritance, isolation and shell chain semantics", async (t) => {
+  const { extractCommandTargetsDetailed } = await import("./core.ts");
+  const cases = [
+    ["bash -lc 'bash scripts/check.sh'", [{ kind: "file", path: "scripts/check.sh" }], false],
+    ["bash -lc 'cd /workspace/a && cd b && npm test'", [{ kind: "package-script", name: "test", directory: "/workspace/a/b" }], false],
+    ["cd /workspace/a && bash -lc 'cd b && bash child.sh' && bash parent.sh", [
+      { kind: "file", path: "/workspace/a/b/child.sh" }, { kind: "file", path: "/workspace/a/parent.sh" },
+    ], false],
+    ["bash -lc 'cd /workspace/a && bash child.sh'; bash parent.sh", [
+      { kind: "file", path: "/workspace/a/child.sh" }, { kind: "file", path: "parent.sh" },
+    ], false],
+    ["cd /workspace/a && bash -lc 'cd - && bash child.sh' && bash parent.sh", [
+      { kind: "file", path: "/workspace/a/parent.sh" },
+    ], true],
+    ["bash -lc 'cd /workspace/a; bash child.sh'", [], true],
+    ["cd /workspace/a || bash -lc 'bash child.sh'", [], true],
+  ];
+  for (const [line, targets, unresolvedRelative] of cases) await t.test(line, () => {
+    assert.deepEqual(extractCommandTargetsDetailed(line, "/workspace"), { targets, dropped: false, unresolvedRelative });
+  });
 });

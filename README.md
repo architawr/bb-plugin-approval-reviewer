@@ -19,6 +19,15 @@ reviewer settles it the way Claude Code and Codex Auto do:
    a path, `VAR=value` or a wrapper such as `env`, `nohup` or `sudo`. Commands
    that hide execution (`$(...)`, backticks, `eval`) or write a file (`>`, `--output`)
    need an exact rule (`2>&1` and `>/dev/null` are fine).
+
+   Literal `sh`, `bash`, `zsh` and `dash` bodies (`-c`, `-lc` or `-cl`,
+   including standard absolute shell paths) use the same parsing for rules and
+   script inspection. For `/bin/bash -lc 'git status --short'`,
+   `command(git status)` covers the inner command. A rule-based allow must cover
+   every inner command; deny and deny-unless-I-ask rules also see nested bodies.
+   Dynamic bodies, extra arguments/options and unsupported syntax stay with you
+   unless an exact always-allow rule names the original command; deny rules
+   still take precedence.
 2. **Model.** A second model judges the request against your latest message:
    routine reversible work is allowed, destructive or unrequested work is
    denied, unclear work is left to you. Pick the model in the plugin's
@@ -32,16 +41,46 @@ reviewer settles it the way Claude Code and Codex Auto do:
    is unavailable, the reviewer automatically fails over to the next model and
    pauses the failing one until its reset time (letting Account Pooler exhaust
    its own accounts first for pooled providers).
-   The model reads your own words, not the agent's: your latest message, the
-   start of your first one, and from the messages in between only the
-   sentences about this action or about permission ("you may push to main",
-   "never touch prod", «запушь в main», «старые сборки можно удалять»), in
-   English and Russian, about 6,000 characters at most. Agent text and command
-   output are left out, so they cannot talk the reviewer into anything. When a
+    The model reads your own words, not the agent's, and only the relevant
+    parts: sentences across the thread that mention this action or grant or
+    refuse permission ("you may push to main", "never touch prod"), in English
+    and Russian, at most 2,000 characters. Your latest and first messages are
+    not sent in full, and thread titles and unrelated sentences are left out.
+    When your newest relevant message is a short cancellation or withdrawal
+    ("Stop.", "Cancel that.", «Стоп.», «Отмена.», "I revoke my permission." /
+    «Отзываю разрешение.»), an earlier allowance may not be replayed: no
+    same-request or file-change cache shortcut and no pre-screen allow — the
+    request goes to the reviewer model, which sees the cancellation, or stays
+    with you when the model reviewer is off. A newer action-specific message
+    ("Push to main now.") resumes normal assessment, an action-specific stop
+    ("Stop the test server") cancels nothing else, and an always-allow rule
+    still allows its request immediately.
+    Credential values are masked before the reviewer, the pre-screen, the
+    review history or the log see them: assignments (`TOKEN=…`, `--api-key …`),
+    the whole value of an `Authorization:` header whatever scheme word follows
+    it (quoted or not; `Bearer` and `Basic` mask their token as before), URL
+    userinfo, known token formats and private-key blocks. Masking is best-effort
+    pattern matching, not a detector for all private data. When the relevant
+    intent or a referenced script is missing, truncated, blocked or partly
+    hidden by masking, the plugin asks you instead of guessing. A request that matches one of
+    your always-allow rules is still allowed immediately. Agent text and command
+    output are left out, so they cannot talk the reviewer into anything. When a
    command invokes a local script (`python`, `node`, `bash`, `./script.sh`,
-   `python -m pkg.mod`, `npm run`, `make`, `just`), the plugin automatically
+   `python -m pkg.mod`, `npm run`, `make`, `just`, and node preload files
+   `--require`/`-r`/`--import`/`--loader`), the plugin automatically
    pre-fetches its source (strictly filtered — no `.env`, keys, secrets or
-   binaries) as untrusted data, and allows the reviewer at most one controlled
+   binaries) as untrusted data — at most 3 scripts, and the inspection covers
+   these command forms only. Relative targets — and the package scripts, make
+   targets, just recipes and python modules they name — are resolved against a
+   plain `cd <directory> &&` earlier in the same command, so the script is read
+   where it will actually run. A child shell inherits that directory, but its
+   own `cd` affects only its body, not following parent-shell targets. When
+   that location cannot be established (including `cd -`), the request is left
+   to you. So is a command whose scripts
+   cannot all be read completely
+   (a fourth script, a missing or blocked file, a make or just recipe cut at
+   the 40-line bound, materially hidden content). The plugin also allows the
+   reviewer at most one controlled
    `inspect` round to read up to 3 imported workspace files without giving the
    model direct shell or filesystem tools. It also
    sees up to five earlier decisions in the thread on the same program or tool.
@@ -81,8 +120,13 @@ thread, who settled it and why, with the reviewer's stages and timings):
 
 - a row under the header while the reviewer checks a request, and the reason
   when it leaves the waiting approval card to you;
-- a **Reviewer** segment above the composer with who reviews, every decision
-  and its reason, and a per-thread Default / On / Off switch.
+- a **Reviewer on** / **Reviewer off** segment above the composer. Click it
+  for decisions, reasons and the per-thread **Default / On / Off** switch.
+  A pending approval replaces the composer, hiding this switch until the
+  composer returns.
+
+Choose the global reviewer model in the plugin settings under **Who reviews**.
+This selection is separate from the thread's model and its Reviewer **On** switch.
 
 To store the pre-screen key without pasting it, put it in a dotenv file on the
 BB server and run `bb approval-reviewer set-decision-key /abs/path/.env
@@ -132,6 +176,7 @@ re-enter changed values here (the pre-screen key is kept).
 ```sh
 npm install
 npm test
+./node_modules/.bin/tsc --noEmit
 bb plugin build .
 bb plugin install . --yes
 ```
