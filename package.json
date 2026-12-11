@@ -48,7 +48,7 @@
     "vaul": "^1.1.2"
   },
   "scripts": {
-    "test": "node --experimental-strip-types --test core.test.mjs"
+    "test": "node --experimental-strip-types --test *.test.mjs"
   },
   "keywords": [
     "bb-plugin",

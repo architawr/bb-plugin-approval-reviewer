@@ -12,6 +12,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { redactText, reduceCredentials, sanitizeReviewValue } from "./privacy.ts";
 import {
   applyRules,
   attemptDeadline,
@@ -66,6 +67,8 @@ import {
   type ProviderScope,
   reviewerActive,
   summarizeApproval,
+  sanitizeRequest,
+  requestPrivacyIncomplete,
   type Decision,
   type PermissionMode,
   type RequestSummary,
@@ -505,10 +508,13 @@ function parseDuration(text: string | undefined): number {
 }
 
 function errorText(error: unknown): string {
-  return error instanceof Error ? error.message : String(error);
+  return redactText(error instanceof Error ? error.message : String(error));
 }
 
 export default async function plugin(bb: BbPluginApi) {
+  const logInfo = (message: string) => bb.log.info(redactText(message));
+  const logWarn = (message: string) => bb.log.warn(redactText(message));
+  const logError = (message: string) => bb.log.error(redactText(message));
   const CONFIG_CHANGED = "approval-reviewer:config";
   // The same file BB used for the old secret setting: <dataDir>/plugins/<id>/secrets/decisionApiKey, next to data.db.
   const keyFile = join(dirname(bb.storage.database().name), "secrets", "decisionApiKey");
@@ -592,7 +598,7 @@ export default async function plugin(bb: BbPluginApi) {
   function setActive(threadId: string, interactionId: string, value: ActiveReview | null): boolean {
     const forThread = activeReviews.get(threadId) ?? new Map<string, ActiveReview>();
     const had = forThread.has(interactionId);
-    if (value) forThread.set(interactionId, value);
+    if (value) forThread.set(interactionId, sanitizeReviewValue(value));
     else forThread.delete(interactionId);
     if (forThread.size) activeReviews.set(threadId, forThread);
     else activeReviews.delete(threadId);
@@ -728,14 +734,14 @@ export default async function plugin(bb: BbPluginApi) {
         threadId: entry.threadId,
         providerId: entry.providerId,
         permissionMode: entry.permissionMode,
-        request: JSON.stringify(entry.request),
-        steps: JSON.stringify(entry.trace.steps),
-        context: entry.trace.context ? JSON.stringify(entry.trace.context) : null,
-        preScreenState: entry.trace.preScreenState ?? null,
-        reviewerPrompt: entry.trace.reviewerPrompt ?? null,
+        request: JSON.stringify(sanitizeRequest(entry.request)),
+        steps: JSON.stringify(sanitizeReviewValue(entry.trace.steps)),
+        context: entry.trace.context ? JSON.stringify(sanitizeReviewValue(entry.trace.context)) : null,
+        preScreenState: entry.trace.preScreenState ? redactText(entry.trace.preScreenState) : null,
+        reviewerPrompt: entry.trace.reviewerPrompt ? redactText(entry.trace.reviewerPrompt) : null,
         decision: entry.decision,
         by: entry.by,
-        reason: entry.reason,
+        reason: redactText(entry.reason),
         totalMs: entry.totalMs,
       });
       if (++insertsSincePrune >= 200) {
@@ -745,7 +751,7 @@ export default async function plugin(bb: BbPluginApi) {
         db.prepare(`DELETE FROM traces WHERE at < (SELECT at FROM traces ORDER BY at DESC LIMIT 1 OFFSET ?)`).run(TRACE_KEEP_ROWS);
       }
     } catch (error) {
-      bb.log.warn(`could not save trace: ${errorText(error)}`);
+      logWarn(`could not save trace: ${errorText(error)}`);
     }
   }
 
@@ -877,7 +883,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function readStored(threadId: string): Promise<Stored> {
     try {
       const parsed = storedSchema.safeParse(await bb.sdk.threads.getPluginMetadata({ threadId, pluginId: PLUGIN_ID }));
-      return parsed.success ? parsed.data : {};
+      return parsed.success ? sanitizeReviewValue(parsed.data) : {};
     } catch {
       return {};
     }
@@ -888,7 +894,7 @@ export default async function plugin(bb: BbPluginApi) {
     await bb.sdk.threads.updatePluginMetadata({
       threadId,
       pluginId: PLUGIN_ID,
-      set: JSON.parse(JSON.stringify(set)),
+      set: JSON.parse(JSON.stringify(sanitizeReviewValue(set))),
       ...(remove.length ? { remove } : {}),
     });
     bb.realtime.publish(CHANGED, { threadId });
@@ -972,7 +978,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return { scanned: rows.length, complete: rows.length < scan || scan >= USER_MESSAGE_SCAN, permissionMode, model, reasoningLevel, latestUserAt, messages };
     } catch (error) {
-      bb.log.warn(`could not read ${threadId}'s turns: ${errorText(error)}`);
+      logWarn(`could not read ${threadId}'s turns: ${errorText(error)}`);
       return { scanned: 0, complete: false, permissionMode: null, model: null, reasoningLevel: null, latestUserAt: null, messages: [] };
     }
   }
@@ -1003,7 +1009,7 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return past;
     } catch (error) {
-      bb.log.warn(`could not read ${threadId}'s decisions: ${errorText(error)}`);
+      logWarn(`could not read ${threadId}'s decisions: ${errorText(error)}`);
       return [];
     }
   }
@@ -1079,7 +1085,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function disposeReviewer(threadId: string) {
     await bb.sdk.threads.stop({ threadId }).catch(() => {});
     await bb.sdk.threads.delete({ threadId, childThreadsConfirmed: true }).catch((error: unknown) => {
-      bb.log.warn(`could not delete reviewer thread ${threadId}: ${errorText(error)}`);
+      logWarn(`could not delete reviewer thread ${threadId}: ${errorText(error)}`);
     });
   }
 
@@ -1195,7 +1201,7 @@ export default async function plugin(bb: BbPluginApi) {
       providerId: args.target.providerId,
       model: scope === "auth" ? null : args.target.model,
       kind: args.classified.kind,
-      reason: args.classified.reason.slice(0, 240),
+      reason: redactText(args.classified.reason).slice(0, 240),
       until,
       streak,
       routedByPool: args.routedByPool,
@@ -1260,7 +1266,7 @@ export default async function plugin(bb: BbPluginApi) {
           });
           if (result.kind !== "not-routed") return result;
         } catch (error) {
-          bb.log.warn(`retry availability RPC (${source.pluginId}) failed for ${threadId}: ${errorText(error)}`);
+          logWarn(`retry availability RPC (${source.pluginId}) failed for ${threadId}: ${errorText(error)}`);
         }
       }
     } catch {
@@ -1316,7 +1322,15 @@ export default async function plugin(bb: BbPluginApi) {
       if (result.contentEncoding !== "utf8") {
         return { path: rawPath, status: "binary", detail: "binary file" };
       }
-      const { content, truncated } = truncateInspectedContent(result.content, options.maxChars ?? INSPECT_LIMITS.maxCharsPerFile);
+      // The installed SDK returns `path`, not a documented canonical/real path.
+      // Recheck the returned path, but do not claim symlink confinement from it.
+      const returned = resolveInspectPath(result.path, { cwd: options.cwd, rootPath: env.rootPath, allowTmp: options.allowTmp });
+      if (!returned.ok || returned.scope !== resolved.scope) {
+        return { path: rawPath, status: "blocked", detail: "returned path is outside the permitted inspection scope or sensitive" };
+      }
+      if (result.content.includes("\0")) return { path: rawPath, status: "binary", detail: "binary content" };
+      const reduced = reduceCredentials(result.content);
+      const { content, truncated } = truncateInspectedContent(reduced.text, options.maxChars ?? INSPECT_LIMITS.maxCharsPerFile);
       return {
         path: rawPath,
         status: "ok",
@@ -1325,6 +1339,7 @@ export default async function plugin(bb: BbPluginApi) {
           ...(resolved.scope === "tmp" ? { note: "outside workspace (/tmp)" } : {}),
           content,
           truncated,
+          materialHidden: reduced.material,
         },
       };
     } catch (error) {
@@ -1343,21 +1358,30 @@ export default async function plugin(bb: BbPluginApi) {
     env: EnvironmentInfo,
     trace: Trace,
     signal: AbortSignal,
-  ): Promise<InspectedFile[]> {
-    if (!request.command || !env.rootPath) return [];
+  ): Promise<{ files: InspectedFile[]; incomplete: boolean }> {
+    if (!request.command) return { files: [], incomplete: false };
     const targets = extractCommandTargets(request.command);
-    if (targets.length === 0) return [];
+    if (targets.length === 0) return { files: [], incomplete: false };
+    if (!env.rootPath) return { files: [], incomplete: true };
     const startedAt = Date.now();
     const files: InspectedFile[] = [];
     const seenLabels = new Set<string>();
     const skipped: string[] = [];
     let totalChars = 0;
+    let incomplete = false;
 
     const addFile = (file: InspectedFile) => {
-      if (seenLabels.has(file.label) || files.length >= INSPECT_LIMITS.maxPreFetchFiles) return;
+      if (seenLabels.has(file.label)) {
+        // Two selected recipes in one manifest must not silently collapse to
+        // the first recipe just because they share a filename.
+        if (!files.some((existing) => existing.label === file.label && existing.content === file.content)) incomplete = true;
+        return;
+      }
+      if (files.length >= INSPECT_LIMITS.maxPreFetchFiles) { incomplete = true; return; }
       const budget = INSPECT_LIMITS.maxTotalChars - totalChars;
-      if (budget < 200) return;
+      if (budget < 200) { incomplete = true; return; }
       const { content, truncated } = truncateInspectedContent(file.content, Math.min(INSPECT_LIMITS.maxCharsPerFile, budget));
+      incomplete ||= Boolean(truncated || file.truncated || file.materialHidden);
       seenLabels.add(file.label);
       totalChars += content.length;
       files.push({ ...file, content, truncated: file.truncated || truncated });
@@ -1369,53 +1393,73 @@ export default async function plugin(bb: BbPluginApi) {
         addFile({ ...res.file, ...(note ? { note: res.file.note ? `${note}; ${res.file.note}` : note } : {}) });
         return true;
       }
-      if (res.status === "blocked") skipped.push(`${rawPath} (${res.detail})`);
+      skipped.push(`${rawPath} (${res.status})`);
       return false;
     };
 
     const tryReadRawText = async (candidates: readonly string[]) => {
       for (const candidate of candidates) {
         const res = await readSafeFile(env, candidate, { cwd: request.cwd, allowTmp: false, maxChars: 64_000, signal });
-        if (res.status === "ok") return res.file;
+        if (res.status === "ok") {
+          incomplete ||= Boolean(res.file.truncated || res.file.materialHidden);
+          return res.file;
+        }
       }
       return null;
     };
 
     for (const target of targets) {
-      if (files.length >= INSPECT_LIMITS.maxPreFetchFiles || totalChars >= INSPECT_LIMITS.maxTotalChars) break;
+      if (files.length >= INSPECT_LIMITS.maxPreFetchFiles || totalChars >= INSPECT_LIMITS.maxTotalChars) { incomplete = true; break; }
       if (target.kind === "file") {
-        await tryReadFile(target.path);
+        if (!await tryReadFile(target.path)) incomplete = true;
       } else if (target.kind === "python-module") {
+        let found = false;
         for (const candidate of pythonModuleCandidates(target.module)) {
-          if (await tryReadFile(candidate, `python -m ${target.module}`)) break;
+          if (await tryReadFile(candidate, `python -m ${target.module}`)) { found = true; break; }
         }
+        incomplete ||= !found;
       } else if (target.kind === "package-script") {
         const pkg = await tryReadRawText(["package.json"]);
         const scriptCmd = pkg ? extractPackageScript(pkg.content, target.name) : null;
         if (scriptCmd) {
           addFile({ label: pkg!.label, note: `script "${target.name}"`, content: scriptCmd });
           // Resolve 1 nested script file if package.json runs e.g. `node scripts/deploy.mjs`.
-          for (const nested of extractCommandTargets(scriptCmd)) {
+          const nestedTargets = extractCommandTargets(scriptCmd);
+          // Keep the existing single nested-script bound; uninspected targets
+          // make this request incomplete rather than adding recursive reads.
+          incomplete ||= nestedTargets.length > 1;
+          for (const nested of nestedTargets) {
             if (nested.kind === "file") {
-              await tryReadFile(nested.path, `from script "${target.name}"`);
+              if (!await tryReadFile(nested.path, `from script "${target.name}"`)) incomplete = true;
               break;
             }
             if (nested.kind === "python-module") {
+              let found = false;
               for (const candidate of pythonModuleCandidates(nested.module)) {
-                if (await tryReadFile(candidate, `from script "${target.name}"`)) break;
+                if (await tryReadFile(candidate, `from script "${target.name}"`)) { found = true; break; }
               }
+              incomplete ||= !found;
               break;
             }
+            incomplete = true;
           }
-        }
+        } else incomplete = true;
       } else if (target.kind === "make-target") {
         const mk = await tryReadRawText(["Makefile", "makefile", "GNUmakefile"]);
         const recipe = mk ? extractMakefileTarget(mk.content, target.name) : null;
-        if (recipe) addFile({ label: mk!.label, note: target.name ? `target "${target.name}"` : "default target", content: recipe });
+        if (recipe) {
+          addFile({ label: mk!.label, note: target.name ? `target "${target.name}"` : "default target", content: recipe });
+          incomplete ||= extractCommandTargets(recipe).length > 0;
+        }
+        else incomplete = true;
       } else if (target.kind === "just-recipe") {
         const jf = await tryReadRawText(["justfile", "Justfile"]);
         const recipe = jf ? extractJustRecipe(jf.content, target.name) : null;
-        if (recipe) addFile({ label: jf!.label, note: target.name ? `recipe "${target.name}"` : "default recipe", content: recipe });
+        if (recipe) {
+          addFile({ label: jf!.label, note: target.name ? `recipe "${target.name}"` : "default recipe", content: recipe });
+          incomplete ||= extractCommandTargets(recipe).length > 0;
+        }
+        else incomplete = true;
       }
     }
 
@@ -1423,9 +1467,9 @@ export default async function plugin(bb: BbPluginApi) {
       stage: "inspect",
       result: files.length > 0 ? "prefetched" : "none",
       ms: Date.now() - startedAt,
-      detail: { files: files.map((file) => file.label), ...(skipped.length ? { skipped } : {}) },
+      detail: { files: files.map((file) => file.label), incomplete, ...(skipped.length ? { skipped } : {}) },
     });
-    return files;
+    return { files, incomplete };
   }
 
   const providerHealthCache = new Map<string, { at: number; ttlMs: number; states: Map<string, { status: string; statusMessage: string | null }> }>();
@@ -1734,7 +1778,7 @@ export default async function plugin(bb: BbPluginApi) {
         hasIdentity = identity.length > 0;
       }
       if (!shouldKeepInterruptedWarm({ turns: entry.turns, hasIdentity })) {
-        bb.log.info(`closing uninitialized cold reviewer ${entry.threadId} after cancellation`);
+        logInfo(`closing uninitialized cold reviewer ${entry.threadId} after cancellation`);
         await dropReviewer(entry);
         return;
       }
@@ -1753,7 +1797,7 @@ export default async function plugin(bb: BbPluginApi) {
       entry.lastUsedAt = Date.now();
       await savePool();
     } catch (error) {
-      bb.log.warn(`could not keep the interrupted reviewer ${entry.threadId}, closing it: ${errorText(error)}`);
+      logWarn(`could not keep the interrupted reviewer ${entry.threadId}, closing it: ${errorText(error)}`);
       await dropReviewer(entry);
     }
   }
@@ -1784,7 +1828,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function trimAll() {
-    await trim(null).catch((error: unknown) => bb.log.warn(`could not close idle reviewers: ${errorText(error)}`));
+    await trim(null).catch((error: unknown) => logWarn(`could not close idle reviewers: ${errorText(error)}`));
   }
 
   /** Threads reviewed by 0.1.4 and earlier keep one warm reviewer in their metadata; move it into the pool. */
@@ -1874,7 +1918,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const state = await bb.sdk.threads.get({ threadId: warm.threadId }).catch(() => null);
         if (!isWarmThreadReusable(state)) {
-          bb.log.info(`dropping non-reusable warm reviewer ${warm.threadId} (status=${state?.status ?? "missing"})`);
+          logInfo(`dropping non-reusable warm reviewer ${warm.threadId} (status=${state?.status ?? "missing"})`);
           await dropReviewer(warm, "background");
           continue;
         }
@@ -1892,7 +1936,7 @@ export default async function plugin(bb: BbPluginApi) {
         const afterSeq = typeof (error as { afterSeq?: unknown })?.afterSeq === "number" ? (error as { afterSeq: number }).afterSeq : 0;
         const timedOut = error instanceof ReviewerTurnError && error.timedOut;
         const inspected = await inspectFailedReviewerThread(warm.threadId, afterSeq, errorText(error), timedOut);
-        bb.log.warn(`warm reviewer (${formatReviewerTarget(target)}) failed [${inspected.classified.kind}]: ${inspected.classified.reason}`);
+        logWarn(`warm reviewer (${formatReviewerTarget(target)}) failed [${inspected.classified.kind}]: ${inspected.classified.reason}`);
         await dropReviewer(warm, "background");
         if (!inspected.classified.retryWarmAsCold || Date.now() >= attemptEnd) {
           throw new AttemptFailedError({
@@ -2019,7 +2063,7 @@ export default async function plugin(bb: BbPluginApi) {
       const target = chain[fallbackIndex]!;
       const health = providerHealth.get(target.providerId);
       if (health && isProviderUnhealthy(health.status)) {
-        const reason = health.statusMessage || `${target.providerId} is ${health.status.replace(/_/g, " ")}`;
+        const reason = (health.statusMessage ? redactText(health.statusMessage) : null) || `${target.providerId} is ${health.status.replace(/_/g, " ")}`;
         skippedReasons.push(`${formatReviewerTarget(target)}: ${reason}`);
         trace.steps.push({
           stage: "reviewer",
@@ -2117,12 +2161,12 @@ export default async function plugin(bb: BbPluginApi) {
                 model: target.model,
                 fallbackIndex,
                 failureKind: error.classified.kind,
-                error: error.classified.reason.slice(0, 300),
+                error: redactText(error.classified.reason).slice(0, 300),
                 cooldownUntil,
                 poolAvailability: error.poolAvailability.kind,
               },
             });
-            bb.log.warn(
+            logWarn(
               `reviewer ${formatReviewerTarget(target)} failed (${error.classified.kind}${index + 1 < toTry.length ? ", trying next fallback" : ""}): ${error.classified.reason}`,
             );
             lastError = error;
@@ -2159,7 +2203,7 @@ export default async function plugin(bb: BbPluginApi) {
         .catch(() => {});
     }
     await trimAll();
-  })().catch((error: unknown) => bb.log.warn(`reviewer pool start-up failed: ${errorText(error)}`));
+  })().catch((error: unknown) => logWarn(`reviewer pool start-up failed: ${errorText(error)}`));
 
   const sweep = setInterval(() => void trimAll(), 60_000);
   bb.onDispose(() => clearInterval(sweep));
@@ -2197,7 +2241,7 @@ export default async function plugin(bb: BbPluginApi) {
       const body: unknown = await response.json().catch(() => null);
       const needsHuman = response.ok ? readNeedsHuman(body) : null;
       const ms = Date.now() - startedAt;
-      bb.log.info(`decision pre-screen ${JSON.stringify({ preset, model, status: response.status, needsHuman, ms })}`);
+      logInfo(`decision pre-screen ${JSON.stringify({ preset, model, status: response.status, needsHuman, ms })}`);
       const cost = (body as { usage?: { cost?: unknown; input_tokens?: unknown } } | null)?.usage;
       trace.steps.push({
         stage: "pre-screen",
@@ -2215,7 +2259,7 @@ export default async function plugin(bb: BbPluginApi) {
       return null;
     } catch (error) {
       if (signal.aborted) throw new Cancelled();
-      bb.log.warn(`decision pre-screen failed (${Date.now() - startedAt} ms): ${errorText(error)}`);
+      logWarn(`decision pre-screen failed (${Date.now() - startedAt} ms): ${errorText(error)}`);
       trace.steps.push({ stage: "pre-screen", result: "error", ms: Date.now() - startedAt, detail: { preset, model, error: errorText(error).slice(0, 300) } });
       return null;
     }
@@ -2256,7 +2300,7 @@ export default async function plugin(bb: BbPluginApi) {
           tokens: last ? { total: last.totalTokens, cacheRead: last.cacheReadInputTokens, cacheWrite: last.cacheWriteInputTokens, output: last.outputTokens } : null,
         },
       });
-      bb.log.info(
+      logInfo(
         `review timings ${JSON.stringify({
           providerId,
           model,
@@ -2270,7 +2314,7 @@ export default async function plugin(bb: BbPluginApi) {
         })}`,
       );
     } catch (error) {
-      bb.log.warn(`could not read review timings: ${errorText(error)}`);
+      logWarn(`could not read review timings: ${errorText(error)}`);
     }
   }
 
@@ -2294,7 +2338,7 @@ export default async function plugin(bb: BbPluginApi) {
     const allow = parseRules(config.allowRules);
     const deny = parseRules(config.denyRules);
     const guardedRules = parseRules(config.guardedRules);
-    for (const bad of [...allow.errors, ...deny.errors, ...guardedRules.errors]) bb.log.warn(`ignoring unparseable rule: ${bad}`);
+    for (const bad of [...allow.errors, ...deny.errors, ...guardedRules.errors]) logWarn(`ignoring unparseable rule: ${bad}`);
     const hard = matchingRule(request, deny.rules);
     if (hard) {
       trace.steps.push({ stage: "hard-deny", result: "deny", detail: { rule: hard.source } });
@@ -2309,7 +2353,8 @@ export default async function plugin(bb: BbPluginApi) {
         return { decision: "deny", by: "rule", reason: `Matches rule ${guardedRule.source}, denied unless you ask for it in this thread` };
       }
       guarded = { rule: guardedRule.source, userWords };
-    } else {
+    }
+    if (!guarded) {
       const ruled = applyRules(request, allow.rules, []);
       if (ruled) {
         trace.steps.push({ stage: "allow-rule", result: ruled.decision, detail: { rule: ruled.rule.source } });
@@ -2317,14 +2362,46 @@ export default async function plugin(bb: BbPluginApi) {
       }
     }
     const { messages, past, latestUserAt } = await context.load();
+    const user = selectUserContext(messages, request);
     const precedents = findPrecedents(request, past);
+    trace.context = sanitizeReviewValue({
+      userMessages: messages.length,
+      earlier: user.earlier,
+      sufficient: user.sufficient,
+      incomplete: user.incomplete,
+      precedents: precedents.similar.map((entry) => ({ decision: entry.decision, by: entry.by, headline: redactText(entry.request.headline).slice(0, 200) })),
+    });
+    const envInfo = reviewed.environmentId ? await getEnvironmentInfo(reviewed.environmentId) : { hostId: null, rootPath: null };
+    const inspectMode = config.scriptInspect.mode;
+    const preScreenPolicy = config.scriptInspect.preScreen;
+    const hasScriptTargets = request.command ? extractCommandTargets(request.command).length > 0 : false;
+    const inspection = inspectMode === "off"
+      ? { files: [], incomplete: hasScriptTargets }
+      : await preFetchCommandFiles(request, envInfo, trace, signal);
+    const inspectedFiles = inspection.files;
+    // These checks precede the remaining positive shortcuts (same-request and
+    // file-change caches, pre-screen and model). An always-allow rule does not
+    // pass through them: it has already been applied above.
+    if (requestPrivacyIncomplete(request) || inspection.incomplete) {
+      const reason = inspection.incomplete
+        ? "Necessary referenced script content is missing, blocked, truncated or materially hidden; please review it."
+        : "Relevant intent or action details are insufficient, omitted or materially hidden; please review this request.";
+      trace.steps.push({ stage: "inspect", result: "ask-incomplete", detail: { reason } });
+      return { decision: "ask", by: "rule", reason };
+    }
+    // Without a matching always-allow rule, missing intent cannot authorize
+    // caches or model/pre-screen inference.
+    if (!user.sufficient || user.incomplete) {
+      const reason = "Relevant intent is insufficient, omitted or materially hidden; please review this request.";
+      trace.steps.push({ stage: "inspect", result: "ask-incomplete", detail: { reason } });
+      return { decision: "ask", by: "rule", reason };
+    }
     // A guarded action always goes to the model, which weighs your latest words.
-    if (!guarded && precedents.exactUser?.decision === "allow") {
+    if (!guarded && !user.requiresReview && precedents.exactUser?.decision === "allow") {
       trace.steps.push({ stage: "precedent", result: "allow" });
       return { decision: "allow", by: "precedent", reason: "You allowed this same request earlier in this thread." };
     }
-    const envInfo = reviewed.environmentId ? await getEnvironmentInfo(reviewed.environmentId) : { hostId: null, rootPath: null };
-    if (!guarded) {
+    if (!guarded && !user.requiresReview) {
       const fileCacheHit = findFileChangeTurnCache(request, past, {
         turnStartedAt: latestUserAt,
         workspaceRoot: envInfo.rootPath,
@@ -2342,23 +2419,15 @@ export default async function plugin(bb: BbPluginApi) {
         };
       }
     }
-    const user = selectUserContext(messages, request);
-    trace.context = {
-      userMessages: messages.length,
-      latestChars: user.latest?.length ?? 0,
-      firstChars: user.first?.length ?? 0,
-      earlier: user.earlier,
-      precedents: precedents.similar.map((entry) => ({ decision: entry.decision, by: entry.by, headline: entry.request.headline.slice(0, 200) })),
-    };
-    const inspectMode = config.scriptInspect.mode;
-    const preScreenPolicy = config.scriptInspect.preScreen;
-    const hasScriptTargets = request.command ? extractCommandTargets(request.command).length > 0 : false;
-    const inspectedFiles = inspectMode === "off" ? [] : await preFetchCommandFiles(request, envInfo, trace, signal);
-    if (!guarded) {
+    if (!guarded && user.cancelled) {
+      // The user's newest relevant message withdrew an earlier allowance; a
+      // confident safe pre-screen answer must not allow it either.
+      trace.steps.push({ stage: "pre-screen", result: "skipped-cancelled", detail: { reason: "a later cancellation withdrew the earlier allowance" } });
+    } else if (!guarded) {
       if (hasScriptTargets && preScreenPolicy === "skip" && config.preScreen.service !== "off") {
         trace.steps.push({ stage: "pre-screen", result: "skipped-script", detail: { reason: "local script routed to reviewer" } });
       } else {
-        const fast = await preScreen(request, user, config, trace, signal, preScreenPolicy === "send" ? inspectedFiles : []);
+        const fast = await preScreen(sanitizeRequest(request), user, config, trace, signal, preScreenPolicy === "send" ? inspectedFiles : []);
         if (fast) return fast;
       }
     }
@@ -2371,9 +2440,9 @@ export default async function plugin(bb: BbPluginApi) {
       };
     }
     const allowInspect = inspectMode === "hybrid" && envInfo.rootPath !== null;
-    const prompt = buildReviewerPrompt(request, {
+    const prompt = buildReviewerPrompt(sanitizeRequest(request), {
       providerId: context.providerId,
-      threadTitle: context.threadTitle,
+      threadTitle: null,
       cwd: request.cwd,
       user,
       precedents: precedents.similar,
@@ -2382,7 +2451,7 @@ export default async function plugin(bb: BbPluginApi) {
       allowInspect,
     }, config.reviewerPolicy.trim() || DEFAULT_REVIEW_POLICY);
     trace.reviewerPrompt = prompt;
-    bb.log.info(`review prompt: ${prompt.length} chars, ${messages.length} user messages, ${precedents.similar.length} precedents, ${inspectedFiles.length} prefetched files`);
+    logInfo(`review prompt: ${prompt.length} chars, ${messages.length} user messages, ${precedents.similar.length} precedents, ${inspectedFiles.length} prefetched files`);
     try {
       const primary: ReviewerModelTarget =
         choice.kind === "model"
@@ -2396,6 +2465,7 @@ export default async function plugin(bb: BbPluginApi) {
           reasoningLevel: entry.reasoningLevel ?? null,
         })),
       );
+      let inspectIncomplete = false;
       const onInspect = allowInspect
         ? async (paths: string[], reason: string): Promise<string | null> => {
             const inspectStarted = Date.now();
@@ -2411,6 +2481,7 @@ export default async function plugin(bb: BbPluginApi) {
                 signal,
               });
               if (entry.status === "ok") remainingBudget = Math.max(0, remainingBudget - entry.file.content.length);
+              inspectIncomplete ||= entry.status !== "ok" || Boolean(entry.file.truncated || entry.file.materialHidden);
               entries.push(entry);
             }
             const read = entries.filter((entry) => entry.status === "ok").map((entry) => (entry.status === "ok" ? entry.file.label : ""));
@@ -2422,15 +2493,19 @@ export default async function plugin(bb: BbPluginApi) {
               ms: Date.now() - inspectStarted,
               detail: { requested, read, ...(blocked.length ? { blocked } : {}), ...(missing.length ? { missing } : {}), reason },
             });
-            bb.log.info(`reviewer inspect round: requested=${JSON.stringify(requested)} read=${JSON.stringify(read)} blocked=${JSON.stringify(blocked)}`);
+            logInfo(`reviewer inspect round: requested=${JSON.stringify(requested)} read=${JSON.stringify(read)} blocked=${JSON.stringify(blocked)}`);
             return buildInspectFollowUpPrompt(entries);
           }
         : undefined;
       const { text: output } = await runBbReviewer(reviewed, interactionId, headline, chain, prompt, config.timeoutSeconds, trace, signal, onInspect);
-      return { ...parseVerdict(output), by: "model" };
+      const verdict = parseVerdict(output);
+      if (verdict.decision === "allow" && inspectIncomplete) {
+        return { decision: "ask", by: "model", reason: "Necessary follow-up file content is missing, blocked, truncated or materially hidden; please review it." };
+      }
+      return { ...verdict, by: "model" };
     } catch (error) {
       if (signal.aborted) throw new Cancelled();
-      bb.log.warn(`reviewer failed: ${errorText(error)}`);
+      logWarn(`reviewer failed: ${errorText(error)}`);
       if (!trace.steps.some((step) => step.stage === "reviewer" && (step.result === "failed" || step.result.startsWith("skipped-")))) {
         trace.steps.push({ stage: "reviewer", result: "error", detail: { error: errorText(error).slice(0, 300) } });
       }
@@ -2481,7 +2556,7 @@ export default async function plugin(bb: BbPluginApi) {
         return { messages: full.messages, past, latestUserAt: full.latestUserAt };
       })());
 
-    const headline = request.headline.slice(0, 300);
+    const headline = redactText(request.headline).slice(0, 300);
     setActive(thread.id, interaction.id, { headline, startedAt: Date.now() });
     await syncReviewing(thread.id);
     const startedAt = Date.now();
@@ -2493,7 +2568,7 @@ export default async function plugin(bb: BbPluginApi) {
     controllers.add(controller);
     const stopWatching = watchSettled(thread.id, interaction.id, CANCEL_POLL_MS, () => {
       controller.abort();
-      bb.log.info(`interaction ${interaction.id} was settled before the reviewer answered; stopping its review`);
+      logInfo(`interaction ${interaction.id} was settled before the reviewer answered; stopping its review`);
       if (setActive(thread.id, interaction.id, null)) void syncReviewing(thread.id).catch(() => {});
     });
     let verdict: Awaited<ReturnType<typeof decide>> | undefined;
@@ -2535,7 +2610,7 @@ export default async function plugin(bb: BbPluginApi) {
       decision,
       by: verdict.by,
       headline,
-      reason: decision === verdict.decision ? verdict.reason : `${verdict.reason} (the agent offered no matching option)`,
+      reason: redactText(decision === verdict.decision ? verdict.reason : `${verdict.reason} (the agent offered no matching option)`),
     };
 
     if (decision !== "ask") {
@@ -2552,7 +2627,7 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         await bb.sdk.threads.interactions.resolve({ threadId: thread.id, interactionId: interaction.id, resolution });
       } catch (error) {
-        bb.log.info(`interaction ${interaction.id} was settled elsewhere: ${errorText(error)}`);
+        logInfo(`interaction ${interaction.id} was settled elsewhere: ${errorText(error)}`);
         return;
       }
     }
@@ -2571,20 +2646,20 @@ export default async function plugin(bb: BbPluginApi) {
       trace,
       decision,
       by: entry.by,
-      reason: entry.reason,
+      reason: redactText(entry.reason),
       totalMs: Date.now() - startedAt,
     });
 
     if (decision === "deny") {
       const text = [
-        `Approval Reviewer denied: ${request.headline.slice(0, 500)}`,
+        `Approval Reviewer denied: ${redactText(request.headline).slice(0, 500)}`,
         `Reason: ${entry.reason}`,
         "Do not retry the same action. Choose a safer way to reach the goal, or stop and ask the user to approve or run it themselves.",
       ].join("\n");
       try {
         await bb.sdk.threads.send({ threadId: thread.id, mode: "steer-if-active", input: [{ type: "text", text, mentions: [] }] });
       } catch (error) {
-        bb.log.warn(`could not tell the agent about the denial: ${errorText(error)}`);
+        logWarn(`could not tell the agent about the denial: ${errorText(error)}`);
       }
     }
   }
@@ -2616,7 +2691,7 @@ export default async function plugin(bb: BbPluginApi) {
         { id: interaction.id, status: interaction.status, payload: interaction.payload },
       );
     } catch (error) {
-      bb.log.error(`review failed for ${key}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
+      logError(`review failed for ${key}: ${error instanceof Error ? (error.stack ?? error.message) : String(error)}`);
     } finally {
       inFlight.delete(key);
       // Any way out of a review (an error, a cancel, settled elsewhere) takes its "Reviewing…" down.
@@ -2851,7 +2926,7 @@ export default async function plugin(bb: BbPluginApi) {
       });
     }
     items.sort((left, right) => right.at - left.at);
-    return { items: items.slice(0, limit), truncated: truncated || items.length > limit };
+    return sanitizeReviewValue({ items: items.slice(0, limit), truncated: truncated || items.length > limit });
   }
 
   bb.rpc.register(rpcContract, {
@@ -2979,7 +3054,7 @@ export default async function plugin(bb: BbPluginApi) {
       const threadId = threadFlag >= 0 ? args[threadFlag + 1] : ctx.threadId;
       const rest = threadFlag >= 0 ? args.filter((_, index) => index !== threadFlag && index !== threadFlag + 1) : args;
       const [command, ...operands] = rest;
-      const out = (value: unknown, text: string) => ({ exitCode: 0, stdout: json ? JSON.stringify(value) : text });
+      const out = (value: unknown, text: string) => ({ exitCode: 0, stdout: json ? JSON.stringify(sanitizeReviewValue(value)) : redactText(text) });
       switch (command) {
         case undefined:
         case "help":
@@ -3027,11 +3102,11 @@ export default async function plugin(bb: BbPluginApi) {
             by: row.decided_by,
             totalMs: row.total_ms,
             outcome: row.outcome,
-            request: (JSON.parse(row.request_json) as RequestSummary).headline.slice(0, 120),
+            request: redactText((JSON.parse(row.request_json) as RequestSummary).headline).slice(0, 120),
             steps: (JSON.parse(row.steps_json) as TraceStep[]).map(
               (step) => `${step.stage}:${step.result}${step.ms !== undefined ? `(${step.ms}ms)` : ""}${typeof step.detail?.needsHuman === "number" ? `[p=${(step.detail.needsHuman as number).toFixed(2)}]` : ""}`,
             ),
-            reason: row.reason.slice(0, 160),
+            reason: redactText(row.reason).slice(0, 160),
           }));
           const text = view
             .map((entry) => `${entry.at}  ${entry.decision.padEnd(5)} by ${entry.by.padEnd(14)} ${String(entry.totalMs).padStart(6)}ms  ${entry.request}\n    ${entry.steps.join(" → ")}${entry.outcome ? `  · you: ${entry.outcome}` : ""}\n    ${entry.reason}`)
@@ -3062,7 +3137,7 @@ export default async function plugin(bb: BbPluginApi) {
           const rows = selectTraces({ sinceMs: parseDuration(sinceFlag >= 0 ? operands[sinceFlag + 1] : "30d"), limit: 20000 });
           await resolveOutcomes(rows.filter((row) => row.decision === "ask" && row.outcome === null).slice(0, 500));
           const lines = rows.map((row) =>
-            JSON.stringify({
+            JSON.stringify(sanitizeReviewValue({
               ...row,
               request: JSON.parse(row.request_json),
               steps: JSON.parse(row.steps_json),
@@ -3070,7 +3145,7 @@ export default async function plugin(bb: BbPluginApi) {
               request_json: undefined,
               steps_json: undefined,
               context_json: undefined,
-            }),
+            })),
           );
           try {
             // A new file only: this command must not be a way to overwrite one.
@@ -3254,5 +3329,5 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
-  bb.log.info("approval reviewer loaded");
+  logInfo("approval reviewer loaded");
 }

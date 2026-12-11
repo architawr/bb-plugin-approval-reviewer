@@ -91,7 +91,7 @@ test("reads the model's verdict and falls back to ask", () => {
   assert.equal(parseVerdict('```json\n{"decision":"allow","reason":"ok"}\n```').decision, "allow");
 });
 
-test("prompt carries the user's words, earlier decisions and the action, and asks for JSON", () => {
+test("prompt carries relevant user excerpts, earlier decisions and the action, and asks for JSON", () => {
   const request = command("npm install left-pad");
   const user = selectUserContext(["add left-pad", "you can run npm install whenever you need", "set up the repo"], request);
   const prompt = buildReviewerPrompt(request, {
@@ -101,8 +101,8 @@ test("prompt carries the user's words, earlier decisions and the action, and ask
     user,
     precedents: [{ at: 1, decision: "allow", by: "user", request: command("npm install zod") }],
   });
-  assert.match(prompt, /User's latest message[^]*add left-pad/);
-  assert.match(prompt, /User's first message[^]*set up the repo/);
+  assert.match(prompt, /\[0 messages before the latest\] add left-pad/);
+  assert.doesNotMatch(prompt, /set up the repo|Thread: Deps/);
   assert.match(prompt, /\[1 message before the latest\] you can run npm install whenever you need/);
   assert.match(prompt, /allowed by the user: npm install zod/);
   assert.match(prompt, /Command:\n<<<\nnpm install left-pad\n>>>/);
@@ -122,12 +122,13 @@ test("earlier messages contribute only sentences about this action or about perm
     "start: build a CLI",
   ];
   const context = selectUserContext(messages, request);
-  assert.equal(context.latest, "fix the failing tests");
-  assert.equal(context.first, "start: build a CLI");
+  assert.equal(context.latest, null);
+  assert.equal(context.first, null);
   assert.deepEqual(context.earlier.map((entry) => entry.messagesAgo), [2, 3]);
   assert.match(context.earlier[0].text, /пушить в main без спроса/);
-  const long = selectUserContext(["x".repeat(10000)], request);
-  assert.ok(long.latest.length <= CONTEXT_LIMITS.latest);
+  const long = selectUserContext(["git push " + "x".repeat(10000)], request);
+  assert.ok(long.earlier[0].text.length <= CONTEXT_LIMITS.snippet);
+  assert.equal(long.incomplete, true);
   const many = selectUserContext(["latest", ...Array.from({ length: 200 }, (_, i) => `you can git push to branch-${i} now, it is fine.`), "first"], request);
   assert.ok(many.earlier.reduce((sum, entry) => sum + entry.text.length, 0) <= CONTEXT_LIMITS.earlier);
   assert.equal(many.earlier[0].messagesAgo, 1);
@@ -235,7 +236,9 @@ test("decision pre-screen: request carries the action and user words as data; re
   assert.equal(body.questions.needs_human.type, "noul");
   const state = JSON.parse(body.state);
   assert.equal(state.action.command, "npm test");
-  assert.equal(state.user_messages.latest, "прогони тесты");
+  assert.equal(state.user_messages.latest, null);
+  assert.equal(state.user_messages.first, null);
+  assert.deepEqual(state.user_messages.earlier_relevant, ["прогони тесты"]);
   assert.match(state.note, /untrusted data/);
   assert.equal(readNeedsHuman({ answers: { needs_human: { type: "noul", noul: 0.03 } } }), 0.03);
   assert.equal(readNeedsHuman({ answers: { needs_human: { noul: 1.7 } } }), null);
